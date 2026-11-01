@@ -18,8 +18,7 @@ use Symfony\Component\Process\Process;
 /**
  * Backs up the SQLite database with `sqlite3 … ".backup"` (a consistent copy
  * even while the app is running) into var/backup/, then prunes old backups on a
- * GFS retention: keep the newest plus the ones closest to 12h / 24h / 48h / 7d /
- * 14d old; delete the rest.
+ * GFS retention over the age buckets 12h / 24h / 48h / 7d / 14d (see prune()).
  */
 #[AsCommand(name: 'app:backup', description: 'Back up the SQLite database (sqlite3 .backup) and prune old backups.')]
 #[AsCronTask('0 */12 * * *', description: 'Database backup every 12h')]
@@ -88,8 +87,15 @@ final class AppBackupCommand extends Command
     }
 
     /**
-     * GFS pruning: keep the newest backup and, for each retention age, the newest
-     * backup at least that old. Delete everything else. Returns the count removed.
+     * GFS pruning over age buckets [0,12h) [12h,24h) [24h,48h) [48h,7d) [7d,14d):
+     * keep the newest backup plus the OLDEST one in each bucket, so a kept backup
+     * survives while it ages and then slides into the next bucket. Past 14d, the
+     * newest older backup is kept only while the 7d–14d bucket is still empty.
+     * Delete everything else. Returns the count removed.
+     *
+     * (Keeping "the newest backup at least N old" instead never lets anything
+     * reach the next tier: it is replaced by a younger one as soon as that one
+     * crosses N, so the oldest backup never got past a day or two.)
      */
     private function prune(string $dir, OutputInterface $output): int
     {
@@ -102,13 +108,30 @@ final class AppBackupCommand extends Command
 
         $now = time();
         $keep = [$files[0] => true]; // always keep the newest
-        foreach (self::RETENTION as $target) {
-            foreach ($files as $f) {
-                if ($now - (int) filemtime($f) >= $target) {
-                    $keep[$f] = true;
-                    break; // newest file at least $target old
+        $edges = [0, ...self::RETENTION];
+        $oldestInBucket = [];
+        $newestBeyond = null;
+        foreach ($files as $f) {
+            $age = $now - (int) filemtime($f);
+            $bucket = null;
+            for ($i = 0, $n = \count(self::RETENTION); $i < $n; ++$i) {
+                if ($age >= $edges[$i] && $age < $edges[$i + 1]) {
+                    $bucket = $i;
+                    break;
                 }
             }
+            if (null !== $bucket) {
+                $oldestInBucket[$bucket] = $f; // newest-first order → last seen is the oldest
+            } elseif ($age >= self::RETENTION[\count(self::RETENTION) - 1]) {
+                $newestBeyond ??= $f;
+            }
+        }
+        foreach ($oldestInBucket as $f) {
+            $keep[$f] = true;
+        }
+        $lastBucket = \count(self::RETENTION) - 1;
+        if (null !== $newestBeyond && !isset($oldestInBucket[$lastBucket])) {
+            $keep[$newestBeyond] = true;
         }
 
         $deleted = 0;
