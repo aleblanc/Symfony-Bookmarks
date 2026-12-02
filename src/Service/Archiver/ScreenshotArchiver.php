@@ -31,8 +31,47 @@ final class ScreenshotArchiver implements AssetArchiverInterface
         return ArchiveAsset::KIND_SCREENSHOT;
     }
 
+
+private function cleanupChromiumProfiles(): void
+{
+$home = getenv('HOME');
+
+if (!$home && function_exists('posix_getpwuid')) {
+    $user = posix_getpwuid(posix_geteuid());
+    $home = $user['dir'] ?? null;
+}
+
+if (!$home) {
+    $this->logger->warning('Chromium cleanup: HOME not found');
+    return;
+}
+
+$directory = $home.'/.cache/chromium-headless';
+    if (!is_dir($directory)) {
+        return;
+    }
+
+    $filesystem = new \Symfony\Component\Filesystem\Filesystem();
+    $threshold = time() - 3600;
+
+    foreach (new \FilesystemIterator($directory) as $item) {
+        if (
+            !$item->isDir()
+            || !str_starts_with($item->getFilename(), 'scoped_dir')
+        ) {
+            continue;
+        }
+
+        if ($item->getMTime() < $threshold) {
+            $filesystem->remove($item->getPathname());
+        }
+    }
+}
+
+
     public function archive(string $url, string $outputPath): void
     {
+$this->cleanupChromiumProfiles();
         $chromePath = $this->chrome->find();
         if (null === $chromePath) {
             throw new \RuntimeException('chromium binary not available');
